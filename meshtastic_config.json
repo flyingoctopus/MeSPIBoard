@@ -1,0 +1,8 @@
+{
+    "interface_type": "spi",
+    "spi_config": {
+        "daemon_host": "localhost",
+        "daemon_port": 4403,
+        "auto_start_daemon": true
+    }
+}

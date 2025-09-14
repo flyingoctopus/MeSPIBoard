@@ -1,10 +1,12 @@
 import json
 import os
 import logging
-from meshtastic.serial_interface import SerialInterface
-from pubsub import pub
+import subprocess
 import time
 import requests
+from meshtastic.serial_interface import SerialInterface
+from meshtastic.tcp_interface import TCPInterface
+from pubsub import pub
 
 CONFIG_FILE = "meshtastic_config.json"
 LOG_FILE = "listener.log"
@@ -21,13 +23,104 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+class SPIInterface:
+    """SPI interface that manages meshtasticd daemon and uses TCP connection."""
+    
+    def __init__(self, config):
+        self.config = config
+        self.interface = None
+        self.daemon_process = None
+        self.daemon_host = config.get("daemon_host", "localhost")
+        self.daemon_port = config.get("daemon_port", 4403)
+        self.auto_start_daemon = config.get("auto_start_daemon", True)
+    
+    def start_daemon(self):
+        """Start meshtasticd if not already running."""
+        if not self.auto_start_daemon:
+            return True
+            
+        try:
+            # Check if daemon is already running
+            result = subprocess.run(['pgrep', 'meshtasticd'], capture_output=True, text=True)
+            if result.returncode == 0:
+                logger.info("meshtasticd already running")
+                return True
+            
+            logger.info("Starting meshtasticd daemon...")
+            self.daemon_process = subprocess.Popen(
+                ['meshtasticd', '--port', str(self.daemon_port)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            
+            # Wait a moment for daemon to start
+            time.sleep(2)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to start meshtasticd: {e}")
+            return False
+    
+    def stop_daemon(self):
+        """Stop meshtasticd if we started it."""
+        if self.daemon_process:
+            try:
+                self.daemon_process.terminate()
+                self.daemon_process.wait(timeout=5)
+                logger.info("meshtasticd daemon stopped")
+            except Exception as e:
+                logger.error(f"Error stopping daemon: {e}")
+    
+    def connect(self):
+        """Connect to meshtasticd via TCP."""
+        if not self.start_daemon():
+            return False
+            
+        try:
+            logger.info(f"Connecting to meshtasticd at {self.daemon_host}:{self.daemon_port}")
+            self.interface = TCPInterface(hostname=self.daemon_host, portNumber=self.daemon_port)
+            logger.info("Successfully connected via SPI interface")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to connect to meshtasticd: {e}")
+            return False
+    
+    def close(self):
+        """Close the TCP connection and stop daemon if needed."""
+        if self.interface:
+            self.interface.close()
+            self.interface = None
+        self.stop_daemon()
+    
+    def sendText(self, text, destinationId):
+        """Send text message via the interface."""
+        if self.interface:
+            return self.interface.sendText(text, destinationId=destinationId)
+        return False
+
+class InterfaceFactory:
+    """Factory class to create appropriate interface based on configuration."""
+    
+    @staticmethod
+    def create_interface(config):
+        """Create interface based on configuration type."""
+        interface_type = config.get("interface_type", "serial")
+        
+        if interface_type == "spi":
+            spi_config = config.get("spi_config", {})
+            return SPIInterface(spi_config)
+        else:
+            # Default to serial interface
+            device_path = config.get("device_path")
+            return SerialInterface(devPath=device_path)
+
 class Interface:
     def __init__(self):
         self.interface = None
         self.handle_message = None  # Callback for message handling
 
-    def load_device_path(self):
-        """Load the device path from the configuration file."""
+    def load_config(self):
+        """Load the configuration from the configuration file."""
         if not os.path.exists(CONFIG_FILE):
             logger.error(f"Configuration file '{CONFIG_FILE}' not found. Please run setup.py to create it.")
             return None
@@ -35,28 +128,31 @@ class Interface:
         try:
             with open(CONFIG_FILE, "r") as config_file:
                 config = json.load(config_file)
-                device_path = config.get("device_path")
-                if not device_path:
-                    logger.error(f"'device_path' not found in '{CONFIG_FILE}'.")
-                    return None
-                logger.info(f"Loaded device path from config: {device_path}")
-                return device_path
+                logger.info(f"Loaded configuration: {config.get('interface_type', 'serial')} interface")
+                return config
         except Exception as e:
             logger.error(f"Error reading configuration file '{CONFIG_FILE}': {e}")
             return None
 
     def connect(self):
         """Attempt to connect to the Meshtastic device."""
-        device_path = self.load_device_path()
-        if not device_path:
-            logger.error("Device path could not be loaded. Exiting...")
+        config = self.load_config()
+        if not config:
+            logger.error("Configuration could not be loaded. Exiting...")
             return
 
-        logger.info(f"Attempting to connect to the Meshtastic device at {device_path}...")
         try:
-            # Initialize the SerialInterface object with the specified device path
-            self.interface = SerialInterface(devPath=device_path)
-            logger.info(f"Successfully connected to Meshtastic device on {device_path}")
+            # Use factory to create appropriate interface
+            self.interface = InterfaceFactory.create_interface(config)
+            
+            # For SPI interface, need to call connect method
+            if hasattr(self.interface, 'connect'):
+                if not self.interface.connect():
+                    logger.error("Failed to connect via SPI interface")
+                    self.interface = None
+                    return
+            
+            logger.info(f"Successfully connected to Meshtastic device via {config.get('interface_type', 'serial')} interface")
             pub.subscribe(self.on_receive, "meshtastic.receive")
         except Exception as e:
             logger.error(f"Failed to connect to Meshtastic device: {e}")
